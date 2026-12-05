@@ -7,16 +7,16 @@ cd /d "%~dp0"
 rem === Ubicacion final del programa (puedes cambiarla) ===
 set "SALIDA=%USERPROFILE%\Desktop\DiagnosticoPC"
 
-rem === Carpeta del .bat (donde esta diagnostico_inicial_v4.py) ===
+rem === Carpeta del .bat (donde esta diagnostico_inicial_v5.py) ===
 set "ORIGEN=%~dp0"
 
 rem === Carpeta temporal para archivos de compilacion ===
 set "TEMPBUILD=%TEMP%\build_diagnostico"
 
-rem === Verificar que diagnostico_inicial_v4.py sea la version nueva ===
-findstr /c:"SEG_CARGA" "%ORIGEN%diagnostico_inicial_v4.py" >nul 2>&1
+rem === Verificar que diagnostico_inicial_v5.py sea la version nueva ===
+findstr /c:"def info_juegos" "%ORIGEN%diagnostico_inicial_v5.py" >nul 2>&1
 if errorlevel 1 (
-    echo ERROR: el diagnostico_inicial_v4.py de esta carpeta es una version antigua o no existe.
+    echo ERROR: el diagnostico_inicial_v5.py de esta carpeta es una version antigua o no existe.
     echo Reemplazalo por el nuevo y vuelve a ejecutar este archivo.
     pause
     exit /b 1
@@ -57,7 +57,7 @@ pyinstaller --noconfirm --onefile --uac-admin --name DiagnosticoPC %ADDLHM% ^
   --distpath "%SALIDA%" ^
   --workpath "%TEMPBUILD%\work" ^
   --specpath "%TEMPBUILD%" ^
-  "%ORIGEN%diagnostico_inicial_v4.py"
+  "%ORIGEN%diagnostico_inicial_v5.py"
 
 if exist "%SALIDA%\DiagnosticoPC.exe" (
     echo.

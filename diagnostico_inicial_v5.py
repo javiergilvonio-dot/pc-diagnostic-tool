@@ -13,21 +13,23 @@ import ctypes
 import hashlib
 import html
 import json
+import ntpath
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 import psutil
 
 GB = 1024 ** 3
 LHM_DLL = "LibreHardwareMonitorLib.dll"
-VERSION = "v4 (04-dic-2026)"
+VERSION = "v5 (04-dic-2026)"
 SEG_REPOSO = 6      # segundos de medición en reposo
 SEG_CARGA = 20      # segundos de la prueba de esfuerzo del CPU
 
@@ -83,6 +85,39 @@ def pawnio_instalado():
     return False
 
 
+def _fecha_ps(valor):
+    """Convierte fechas de PowerShell ('/Date(1556668800000)/', ISO o WMI) a AAAA-MM-DD."""
+    if not valor:
+        return None
+    s = str(valor)
+    m = re.search(r"/Date\((-?\d+)", s)
+    if m:
+        try:
+            return datetime.fromtimestamp(int(m.group(1)) / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+        except (OverflowError, OSError, ValueError):
+            return None
+    m = re.match(r"(\d{4})-(\d{2})-(\d{2})", s) or re.match(r"(\d{4})(\d{2})(\d{2})", s)
+    return "-".join(m.groups()) if m else s
+
+
+def seguro(fn, defecto, *args):
+    """Ejecuta una lectura opcional: si falla, devuelve un valor por defecto en vez de romper todo."""
+    try:
+        return fn(*args)
+    except Exception:
+        return defecto
+
+
+def _reg_valor(raiz, ruta, nombre):
+    """Lee un valor del registro; devuelve None si no existe."""
+    try:
+        import winreg
+        with winreg.OpenKey(raiz, ruta) as clave:
+            return winreg.QueryValueEx(clave, nombre)[0]
+    except (OSError, ImportError):
+        return None
+
+
 # ---------- recolección básica ----------
 def info_sistema():
     arranque = datetime.fromtimestamp(psutil.boot_time())
@@ -103,13 +138,13 @@ def info_cpu():
 def info_placa_base():
     """Identificación de placa, equipo OEM y BIOS mediante SMBIOS/WMI."""
     placas = ps("Get-CimInstance Win32_BaseBoard | "
-                "Select Manufacturer,Product,Version,SerialNumber")
+                "Select Manufacturer,Product,Version")
     equipos = ps("Get-CimInstance Win32_ComputerSystem | Select Manufacturer,Model")
     bios = ps("Get-CimInstance Win32_BIOS | Select SMBIOSBIOSVersion,Version,ReleaseDate")
     return {
         "placas": placas,
         "equipo": equipos[0] if equipos else {},
-        "bios": bios[0] if bios else {},
+        "bios": ({**bios[0], "ReleaseDate": _fecha_ps(bios[0].get("ReleaseDate"))} if bios else {}),
     }
 
 
@@ -122,11 +157,13 @@ def info_ram():
     tipos = {20: "DDR", 21: "DDR2", 24: "DDR3", 26: "DDR4",
              30: "LPDDR4", 34: "DDR5", 35: "LPDDR5"}
     maximos, ranuras = [], 0
-    for a in arreglos:
+    memoria_sistema = [a for a in arreglos if a.get("Use") in (3, None)] or arreglos
+    for a in memoria_sistema:
         ex, basico = a.get("MaxCapacityEx"), a.get("MaxCapacity")
         try:
-            capacidad = (int(ex) / GB if ex not in (None, 0, "0")
-                         else int(basico) * 1024 / GB)
+            # Ambos valores vienen en kilobytes (documentación de Microsoft)
+            kb = int(ex) if ex not in (None, 0, "0") else int(basico)
+            capacidad = kb / (1024 * 1024)
             if capacidad > 0:
                 maximos.append(capacidad)
         except (TypeError, ValueError):
@@ -445,17 +482,48 @@ def _agregar(muestras, t0, t1):
     return out
 
 
-def prueba_cpu(segundos):
+TEMP_ABORTO = 100   # °C: si el CPU llega a esta temperatura, la prueba se detiene sola
+
+
+def _vigilar_temperatura(ruta, abortar, fin, info):
+    """Mientras dura la prueba de esfuerzo, lee la última muestra de sensores y la detiene
+    si el CPU alcanza TEMP_ABORTO °C."""
+    while not fin.is_set():
+        try:
+            with open(ruta, "rb") as f:
+                f.seek(0, 2)
+                tam = f.tell()
+                f.seek(max(0, tam - 4096))
+                cola = f.read().decode("utf-8", "replace")
+            lineas = [x for x in cola.splitlines() if x.strip().startswith("{")]
+            if lineas:
+                d = json.loads(lineas[-1])
+                temps = [v for k, v in d.items()
+                         if k.startswith("Cpu|") and "|Temperature|" in k
+                         and "distance" not in k.lower() and "tjmax" not in k.lower()
+                         and isinstance(v, (int, float))]
+                if temps and max(temps) >= TEMP_ABORTO:
+                    info["abortada_a"] = max(temps)
+                    abortar.set()
+                    return
+        except (OSError, ValueError):
+            pass
+        fin.wait(1.0)
+
+
+def prueba_cpu(segundos, abortar=None):
     """Carga todos los hilos del CPU calculando SHA-256 (hashlib libera el GIL).
-    Devuelve MB/s procesados: sirve para comparar tu PC contra sí misma más adelante."""
+    Devuelve MB/s procesados: sirve para comparar tu PC contra sí misma más adelante.
+    Si se activa 'abortar', se detiene antes."""
     hilos = os.cpu_count() or 4
     buf = os.urandom(1 << 20)
-    fin = time.time() + segundos
+    inicio = time.time()
+    fin = inicio + segundos
     cuenta = [0] * hilos
 
     def trabajo(i):
         n = 0
-        while time.time() < fin:
+        while time.time() < fin and not (abortar and abortar.is_set()):
             hashlib.sha256(buf).digest()
             n += 1
         cuenta[i] = n
@@ -465,7 +533,7 @@ def prueba_cpu(segundos):
         t.start()
     for t in ts:
         t.join()
-    return round(sum(cuenta) / segundos, 1)
+    return round(sum(cuenta) / max(0.1, time.time() - inicio), 1)
 
 
 def prueba_disco_escritura(mb=256):
@@ -491,7 +559,7 @@ def prueba_disco_escritura(mb=256):
 def medir_sensores(prueba_carga):
     sens = {"admin": es_admin(), "pawnio": pawnio_instalado(), "lhm": False,
             "lhm_error": None, "nvidia_smi": False, "reposo": {}, "carga": {},
-            "cpu_mbs": None}
+            "cpu_mbs": None, "carga_abortada_c": None}
     carpeta_dll = buscar_lhm()
     exe_nv = buscar_nvidia_smi()
     sens["nvidia_smi"] = bool(exe_nv)
@@ -536,7 +604,13 @@ def medir_sensores(prueba_carga):
         if prueba_carga:
             print(f"  Prueba de esfuerzo del CPU ({SEG_CARGA} s)...")
             t_c0 = time.time()
-            sens["cpu_mbs"] = prueba_cpu(SEG_CARGA)
+            abortar, fin_vig, info_aborto = threading.Event(), threading.Event(), {}
+            if proc is not None:
+                threading.Thread(target=_vigilar_temperatura,
+                                 args=(salida, abortar, fin_vig, info_aborto), daemon=True).start()
+            sens["cpu_mbs"] = prueba_cpu(SEG_CARGA, abortar)
+            fin_vig.set()
+            sens["carga_abortada_c"] = info_aborto.get("abortada_a")
             t_c1 = time.time()
 
         parar_nv.set()
@@ -559,6 +633,242 @@ def medir_sensores(prueba_carga):
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return sens
+
+
+# ---------- configuración para juegos ----------
+class _DEVMODEW(ctypes.Structure):
+    """Estructura DEVMODEW de Windows (220 bytes) para consultar los modos de pantalla."""
+    _fields_ = [
+        ("dmDeviceName", ctypes.c_uint16 * 32),
+        ("dmSpecVersion", ctypes.c_uint16), ("dmDriverVersion", ctypes.c_uint16),
+        ("dmSize", ctypes.c_uint16), ("dmDriverExtra", ctypes.c_uint16),
+        ("dmFields", ctypes.c_uint32),
+        ("dmPositionX", ctypes.c_int32), ("dmPositionY", ctypes.c_int32),
+        ("dmDisplayOrientation", ctypes.c_uint32), ("dmDisplayFixedOutput", ctypes.c_uint32),
+        ("dmColor", ctypes.c_int16), ("dmDuplex", ctypes.c_int16),
+        ("dmYResolution", ctypes.c_int16), ("dmTTOption", ctypes.c_int16),
+        ("dmCollate", ctypes.c_int16),
+        ("dmFormName", ctypes.c_uint16 * 32),
+        ("dmLogPixels", ctypes.c_uint16),
+        ("dmBitsPerPel", ctypes.c_uint32), ("dmPelsWidth", ctypes.c_uint32),
+        ("dmPelsHeight", ctypes.c_uint32), ("dmDisplayFlags", ctypes.c_uint32),
+        ("dmDisplayFrequency", ctypes.c_uint32),
+        ("dmICMMethod", ctypes.c_uint32), ("dmICMIntent", ctypes.c_uint32),
+        ("dmMediaType", ctypes.c_uint32), ("dmDitherType", ctypes.c_uint32),
+        ("dmReserved1", ctypes.c_uint32), ("dmReserved2", ctypes.c_uint32),
+        ("dmPanningWidth", ctypes.c_uint32), ("dmPanningHeight", ctypes.c_uint32),
+    ]
+
+
+def info_monitor():
+    """Resolución y Hz actuales de la pantalla principal, y los Hz máximos que el driver
+    ofrece a esa misma resolución."""
+    try:
+        enum = ctypes.windll.user32.EnumDisplaySettingsW
+        dm = _DEVMODEW()
+        dm.dmSize = ctypes.sizeof(_DEVMODEW)
+        if not enum(None, -1, ctypes.byref(dm)):          # -1 = modo actual
+            return None
+        ancho, alto, actual = dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency
+        maximo = actual
+        for i in range(4000):
+            m = _DEVMODEW()
+            m.dmSize = ctypes.sizeof(_DEVMODEW)
+            if not enum(None, i, ctypes.byref(m)):
+                break
+            if m.dmPelsWidth == ancho and m.dmPelsHeight == alto and m.dmDisplayFrequency > 1:
+                maximo = max(maximo, m.dmDisplayFrequency)
+        return {"ancho": ancho, "alto": alto, "hz_actual": actual, "hz_max": maximo}
+    except Exception:
+        return None
+
+
+def leer_rebar_nvidia(exe):
+    """Tamaño de la ventana BAR1 (MiB) de una GPU NVIDIA: 256 = Resizable BAR apagado;
+    valores grandes (≥ 1024) = activo."""
+    try:
+        r = subprocess.run([exe, "-q", "-d", "MEMORY"], capture_output=True, text=True, timeout=15)
+        m = re.search(r"BAR1 Memory Usage\s*Total\s*:\s*(\d+)\s*MiB", r.stdout)
+        return int(m.group(1)) if m else None
+    except Exception:
+        return None
+
+
+def info_red():
+    """Adaptadores de red activos y su tipo (Wi-Fi o Ethernet)."""
+    datos = ps("Get-NetAdapter -Physical | Where-Object Status -eq 'Up' | "
+               "Select Name,PhysicalMediaType,LinkSpeed")
+    res = []
+    for d in datos:
+        crudo = str(d.get("PhysicalMediaType") or "")
+        if "802.11" in crudo or "wireless" in crudo.lower():
+            tipo = "Wi-Fi"
+        elif "802.3" in crudo:
+            tipo = "Ethernet"
+        else:
+            tipo = crudo or "Otro"
+        res.append({"nombre": d.get("Name"), "tipo": tipo, "velocidad": d.get("LinkSpeed")})
+    return res
+
+
+def info_juegos(gpus, exe_nvidia):
+    """Configuración de Windows que influye en los juegos. Todo es de solo lectura."""
+    try:
+        import winreg
+    except ImportError:
+        return {}
+    HKCU, HKLM = winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE
+    j = {}
+
+    # Modo Juego (si no hay valor guardado, Windows lo trae activado)
+    barra = r"Software\Microsoft\GameBar"
+    auto = _reg_valor(HKCU, barra, "AutoGameModeEnabled")
+    permitir = _reg_valor(HKCU, barra, "AllowAutoGameMode")
+    j["modo_juego"] = {"activado": not (auto == 0 or permitir == 0),
+                       "explicito": auto is not None or permitir is not None}
+
+    # Programación de GPU acelerada por hardware (HAGS): 2 = activada, 1 = desactivada
+    hw = _reg_valor(HKLM, r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers", "HwSchMode")
+    try:
+        build = int(platform.version().split(".")[2])
+    except (IndexError, ValueError):
+        build = 0
+    estado = "activada" if hw == 2 else "desactivada" if hw == 1 else "no_disponible"
+    j["hags"] = {"valor": hw, "estado": estado, "build": build}
+
+    # Captura de Xbox Game Bar
+    dvr = r"Software\Microsoft\Windows\CurrentVersion\GameDVR"
+    j["captura"] = {
+        "game_dvr": _reg_valor(HKCU, r"System\GameConfigStore", "GameDVR_Enabled"),
+        "segundo_plano": _reg_valor(HKCU, dvr, "HistoricalCaptureEnabled"),
+    }
+
+    # Integridad de memoria (seguridad basada en virtualización)
+    hvci = _reg_valor(HKLM, r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios"
+                            r"\HypervisorEnforcedCodeIntegrity", "Enabled")
+    j["integridad_memoria"] = (hvci == 1)
+
+    # Preferencias de GPU por aplicación (Configuración > Pantalla > Gráficos)
+    ruta_pref = r"Software\Microsoft\DirectX\UserGpuPreferences"
+    valores = _valores_registro(HKCU, ruta_pref)
+    prefs = []
+    for nombre, valor in valores.items():
+        if nombre == "DirectXUserGlobalSettings":
+            continue
+        m = re.search(r"GpuPreference=(\d)", str(valor))
+        es_ruta = ("\\" in nombre) or ("/" in nombre)
+        prefs.append({"ruta": nombre, "exe": ntpath.basename(nombre) if es_ruta else nombre,
+                      "preferencia": int(m.group(1)) if m else 0,
+                      "existe": os.path.isfile(nombre) if es_ruta else None})
+    j["preferencias_gpu"] = prefs
+    m = re.search(r"SwapEffectUpgradeEnable=(\d)", str(valores.get("DirectXUserGlobalSettings", "")))
+    j["optimizacion_ventana"] = int(m.group(1)) if m else None
+
+    # Drivers de GPU (fecha) – se ignoran los adaptadores virtuales/básicos
+    drivers = []
+    for g in gpus:
+        nombre = str(g.get("Name") or "")
+        if any(x in nombre.lower() for x in ("basic", "remote", "virtual", "parsec", "meta")):
+            continue
+        fecha = _fecha_ps(g.get("DriverDate"))
+        dias = None
+        if fecha:
+            try:
+                dias = (datetime.now() - datetime.strptime(fecha, "%Y-%m-%d")).days
+            except ValueError:
+                pass
+        drivers.append({"nombre": nombre, "version": g.get("DriverVersion"),
+                        "fecha": fecha, "dias": dias})
+    j["drivers_gpu"] = drivers
+
+    j["monitor"] = info_monitor()
+    j["red"] = seguro(info_red, [])
+    j["rebar_mb"] = leer_rebar_nvidia(exe_nvidia) if exe_nvidia else None
+    return j
+
+
+def hallazgos_juegos(r):
+    """Problemas concretos de configuración que afectan la experiencia en juegos."""
+    h = []
+    j = r.get("juegos") or {}
+    if not j:
+        return h
+
+    if not j["modo_juego"]["activado"]:
+        h.append(("BAJO", "El Modo Juego de Windows está desactivado. Activarlo ayuda a mantener los FPS "
+                          "más estables y evita que Windows Update instale drivers o pida reiniciar mientras juegas."))
+    if j["hags"]["estado"] == "desactivada":
+        h.append(("BAJO", "La programación de GPU acelerada por hardware (HAGS) está desactivada. Con GPU y "
+                          "driver compatibles puede reducir la carga del CPU y la latencia; el efecto varía según "
+                          "el juego, así que puedes probarla y revertirla. NVIDIA la recomienda para DLSS Frame "
+                          "Generation en las RTX serie 40."))
+    if j["captura"].get("segundo_plano") == 1:
+        h.append(("MEDIO", "La grabación en segundo plano de Xbox Game Bar está activa: graba el juego de forma "
+                           "continua y consume GPU, CPU y disco. Desactívala en Configuración > Juegos > Capturas "
+                           "si no la usas."))
+    mon = j.get("monitor")
+    if mon and mon["hz_actual"] and mon["hz_actual"] + 5 <= mon["hz_max"]:
+        h.append(("MEDIO", f"Tu pantalla está a {mon['hz_actual']} Hz, pero el driver ofrece hasta "
+                           f"{mon['hz_max']} Hz a {mon['ancho']}×{mon['alto']}. Súbela en Configuración > Sistema > "
+                           "Pantalla > Pantalla avanzada: los juegos se ven más fluidos."))
+    prefs = j.get("preferencias_gpu", [])
+    ahorro = [p["exe"] for p in prefs if p["preferencia"] == 1]
+    if len(j.get("drivers_gpu", [])) >= 2 and ahorro:
+        h.append(("MEDIO", "Estas aplicaciones están forzadas a la GPU de ahorro de energía: "
+                           + ", ".join(ahorro[:5]) + ". Si son juegos, cámbialos a Alto rendimiento en "
+                           "Configuración > Sistema > Pantalla > Gráficos."))
+    if j.get("optimizacion_ventana") == 0:
+        h.append(("BAJO", "Las optimizaciones para juegos en ventana están desactivadas. Mejoran la latencia en "
+                          "juegos DirectX 10/11 en ventana o sin bordes."))
+
+    ram = r["ram"]
+    mods = [m for m in ram["modulos"] if m["capacidad_gb"] > 0]
+    soldada = any(str(m.get("tipo", "")).startswith("LPDDR") for m in mods)
+    if len(mods) == 1 and not soldada and (ram.get("ranuras_totales") or 0) >= 2:
+        h.append(("MEDIO", "Tu RAM es un solo módulo (canal único) y la placa tiene más ranuras. Con dos módulos "
+                           "iguales (doble canal) se gana ancho de banda, algo que se nota en juegos, sobre todo "
+                           "con gráficos integrados."))
+
+    drivers = j.get("drivers_gpu", [])
+    for d in drivers:
+        if len(drivers) > 1 and "intel" in d["nombre"].lower():
+            continue      # con tarjeta dedicada, el driver del gráfico integrado importa menos
+        if d["dias"] is not None and d["dias"] > 180:
+            h.append(("BAJO", f"El driver de {d['nombre']} es del {d['fecha']} (hace unos {d['dias'] // 30} meses). "
+                              "Los drivers nuevos suelen traer mejoras para juegos recientes."))
+    return h
+
+
+def notas_juegos(r):
+    """Observaciones informativas: no restan puntaje."""
+    j = r.get("juegos") or {}
+    notas = []
+    if not j:
+        return notas
+    if j["hags"]["estado"] == "no_disponible":
+        notas.append("La programación de GPU acelerada por hardware (HAGS) no está disponible: depende de que la "
+                     "GPU, su driver (WDDM 2.7 o superior) y Windows 10 2004 o posterior la soporten.")
+    if j.get("integridad_memoria"):
+        notas.append("La Integridad de memoria (seguridad basada en virtualización) está activada. Protege tu "
+                     "equipo y, en algunos equipos y juegos, puede costar unos pocos FPS. No recomendamos "
+                     "desactivarla solo por rendimiento.")
+    rb = j.get("rebar_mb")
+    if rb is not None:
+        if rb >= 1024:
+            notas.append(f"Resizable BAR parece activo (ventana BAR1 de {rb:,} MiB).")
+        else:
+            notas.append("Resizable BAR no parece activo (ventana BAR1 de 256 MiB). Si tu GPU es RTX 30/40 o "
+                         "equivalente y tu placa lo soporta, puede activarse en la BIOS (Above 4G Decoding + "
+                         "Resizable BAR); en GPUs antiguas esta opción no existe.")
+    red = j.get("red") or []
+    if red and all(x["tipo"] == "Wi-Fi" for x in red):
+        notas.append("Tu conexión activa es Wi-Fi. Para juegos online, un cable Ethernet suele dar una latencia "
+                     "más estable.")
+    viejas = [p["exe"] for p in j.get("preferencias_gpu", []) if p["existe"] is False]
+    if viejas:
+        notas.append(f"Hay {len(viejas)} preferencias de GPU de programas que ya no existen en el disco "
+                     f"(por ejemplo {viejas[0]}). Puedes quitarlas en Configuración > Sistema > Pantalla > Gráficos.")
+    return notas
 
 
 # ---------- interpretación de sensores ----------
@@ -749,6 +1059,12 @@ def diagnosticar(r):
             h.append(("MEDIO" if d["desgaste"] < 90 else "ALTO",
                       f"El disco {d['nombre']} reporta {d['desgaste']:.0f}% de desgaste. "
                       "Planifica un reemplazo y respalda tus datos."))
+    ab = r["sensores"].get("carga_abortada_c")
+    if ab:
+        h.append(("ALTO", f"La prueba de esfuerzo se detuvo por seguridad: el CPU llegó a {ab:.0f} °C en pocos "
+                          "segundos. Revisa que el cooler esté bien montado y girando, y la pasta térmica, "
+                          "antes de exigir el equipo con juegos."))
+    h.extend(hallazgos_juegos(r))
     return h
 
 
@@ -794,7 +1110,8 @@ td.wrapc{white-space:normal;word-break:break-all;color:var(--sub);font-size:12px
 .bar{height:8px;border-radius:99px;background:var(--line);min-width:120px;overflow:hidden}
 .bar i{display:block;height:100%;border-radius:99px}
 .pill{padding:2px 10px;border-radius:99px;font-size:12px;font-weight:600}
-.pill.ok{background:var(--okbg);color:var(--ok)}.pill.off{background:var(--lowbg);color:var(--sub)}.pill.bad{background:var(--badbg);color:var(--bad)}
+.pill.ok{background:var(--okbg);color:var(--ok)}.pill.off{background:var(--lowbg);color:var(--sub)}.pill.bad{background:var(--badbg);color:var(--bad)}.pill.warn{background:var(--warnbg);color:var(--warn)}
+td.txt{white-space:normal;color:var(--sub);font-size:13px;min-width:260px}
 footer{margin-top:34px;color:var(--sub);font-size:12px;text-align:center}
 @media print{body{background:#fff}.card,.tabla,header{break-inside:avoid}}
 """
@@ -905,6 +1222,112 @@ def html_rendimiento(r):
     return _tabla(["Componente", "Medida", "Reposo / valor", "Bajo carga / resultado"], filas)
 
 
+PREF_TXT = {0: "Windows decide", 1: "Ahorro de energía", 2: "Alto rendimiento"}
+
+
+def _pill(texto, nivel):
+    return f'<span class="pill {nivel}">{html.escape(texto)}</span>'
+
+
+def html_juegos(r):
+    e = html.escape
+    j = r.get("juegos") or {}
+    if not j:
+        return ""
+    filas = []
+
+    def fila(nombre, pill, texto):
+        filas.append(f'<tr><td>{e(nombre)}</td><td>{pill}</td><td class="txt">{e(texto)}</td></tr>')
+
+    mj = j["modo_juego"]
+    if mj["activado"]:
+        suf = "" if mj["explicito"] else " (valor de Windows)"
+        fila("Modo Juego", _pill("Activado" + suf, "ok"),
+             "Da prioridad al juego y evita que Windows Update instale drivers o pida reiniciar mientras juegas.")
+    else:
+        fila("Modo Juego", _pill("Desactivado", "warn"),
+             "Conviene activarlo en Configuración > Juegos > Modo Juego.")
+
+    hg = j["hags"]["estado"]
+    if hg == "activada":
+        fila("Programación de GPU por hardware (HAGS)", _pill("Activada", "ok"),
+             "La GPU gestiona su propia cola de trabajo: menos carga para el CPU y posible menor latencia.")
+    elif hg == "desactivada":
+        fila("Programación de GPU por hardware (HAGS)", _pill("Desactivada", "warn"),
+             "Se activa en Configuración > Sistema > Pantalla > Gráficos. Prueba y compara en tus juegos.")
+    else:
+        fila("Programación de GPU por hardware (HAGS)", _pill("No disponible", "off"),
+             "Tu GPU, driver o versión de Windows no la ofrecen.")
+
+    sp = j["captura"].get("segundo_plano")
+    if sp == 1:
+        fila("Grabación en segundo plano (Xbox Game Bar)", _pill("Activa", "warn"),
+             "Graba continuamente mientras juegas y consume recursos.")
+    else:
+        fila("Grabación en segundo plano (Xbox Game Bar)", _pill("Desactivada", "ok"),
+             "No consume recursos mientras juegas.")
+
+    ov = j.get("optimizacion_ventana")
+    if ov == 1:
+        fila("Optimizaciones para juegos en ventana", _pill("Activadas", "ok"),
+             "Mejoran la latencia en juegos DirectX 10/11 en ventana o sin bordes.")
+    elif ov == 0:
+        fila("Optimizaciones para juegos en ventana", _pill("Desactivadas", "warn"),
+             "Se activan en Configuración > Sistema > Pantalla > Gráficos.")
+    else:
+        fila("Optimizaciones para juegos en ventana", _pill("Valor de Windows", "off"),
+             "No hay una elección guardada; Windows usa su valor predeterminado.")
+
+    fila("Integridad de memoria (seguridad)",
+         _pill("Activada" if j["integridad_memoria"] else "Desactivada", "off"),
+         "Función de seguridad de Windows. Activada protege más; en algunos equipos cuesta pocos FPS.")
+
+    rb = j.get("rebar_mb")
+    if rb is None:
+        fila("Resizable BAR", _pill("No evaluado", "off"), "Solo se detecta en tarjetas NVIDIA con nvidia-smi.")
+    elif rb >= 1024:
+        fila("Resizable BAR", _pill(f"Activo ({rb:,} MiB)", "ok"), "La CPU accede a toda la memoria de video de la GPU.")
+    else:
+        fila("Resizable BAR", _pill("No detectado", "off"),
+             "Si tu GPU y placa lo soportan, se activa en la BIOS.")
+
+    mon = j.get("monitor")
+    if mon:
+        bajo = mon["hz_actual"] + 5 <= mon["hz_max"]
+        fila("Pantalla principal", _pill(f"{mon['hz_actual']} Hz", "warn" if bajo else "ok"),
+             f"{mon['ancho']}×{mon['alto']}; el driver ofrece hasta {mon['hz_max']} Hz a esa resolución.")
+
+    for d in j.get("drivers_gpu", []):
+        viejo = d["dias"] is not None and d["dias"] > 180
+        fila(f"Driver de {d['nombre']}", _pill(d["fecha"] or "Sin fecha", "warn" if viejo else "ok"),
+             f"Versión {d['version']}." + (" Hace más de 6 meses: revisa si hay una nueva." if viejo else ""))
+
+    for x in j.get("red") or []:
+        fila(f"Conexión: {x['nombre']}", _pill(x["tipo"], "off"), f"Velocidad del enlace: {x['velocidad'] or 'no informada'}.")
+
+    out = _tabla(["Configuración", "Estado", "Qué significa"], filas)
+
+    prefs = j.get("preferencias_gpu", [])
+    out += ('<div class="sub" style="margin:18px 0 8px">Aplicaciones con preferencia de GPU '
+            '(Configuración &gt; Sistema &gt; Pantalla &gt; Gráficos)</div>')
+    if prefs:
+        doble = len(j.get("drivers_gpu", [])) >= 2
+        filas_p = []
+        for p in sorted(prefs, key=lambda x: x["exe"].lower()):
+            existe = {True: _pill("Existe", "ok"), False: _pill("No encontrado", "off"),
+                      None: _pill("App de la Tienda", "off")}[p["existe"]]
+            nivel = "warn" if (p["preferencia"] == 1 and doble) else "ok" if p["preferencia"] == 2 else "off"
+            filas_p.append(f"<tr><td>{e(p['exe'])}</td><td>{_pill(PREF_TXT.get(p['preferencia'], '?'), nivel)}</td>"
+                           f"<td>{existe}</td></tr>")
+        out += _tabla(["Aplicación", "Preferencia", "Archivo"], filas_p)
+    else:
+        out += '<div class="card">No hay aplicaciones con preferencia de GPU: Windows decide en todas.</div>'
+
+    for n in r.get("notas_juegos", []):
+        out += f'<div class="aviso">{e(n)}</div>'
+    return out
+
+
 def generar_html(r):
     e = html.escape
     orden = {"ALTO": 0, "MEDIO": 1, "BAJO": 2}
@@ -928,7 +1351,7 @@ def generar_html(r):
         for m in ram["modulos"]) or "Sin detalle"
     gpus = "".join(
         f'<div class="card"><div class="t">Tarjeta gráfica</div><div class="v">{e(str(g.get("Name")))}</div>'
-        f'<div class="d">Driver {e(str(g.get("DriverVersion")))} · {e(str(g.get("CurrentRefreshRate")))} Hz</div></div>'
+        f'<div class="d">Driver {e(str(g.get("DriverVersion")))}{(" · " + str(g.get("CurrentRefreshRate")) + " Hz") if g.get("CurrentRefreshRate") else ""}</div></div>'
         for g in r["gpu"])
 
     tarjetas = f"""
@@ -1009,6 +1432,7 @@ def generar_html(r):
     tabla_rend = html_rendimiento(r)
     sec_rend = f"<h2>Rendimiento de los componentes</h2>{tabla_rend}" if tabla_rend else ""
     sec_temp = html_temperaturas(r)
+    sec_juegos = (f"<h2>Optimización para juegos</h2>{html_juegos(r)}" if r.get("juegos") else "")
     sec_tmp = (_tabla(["Tipo", "Carpeta", "Tamaño"], filas_t) if filas_t
                else '<div class="card">Sin datos</div>')
     sec_ini = (_tabla(["Programa", "Estado", "Origen", "Comando"], filas_i) if filas_i
@@ -1030,6 +1454,7 @@ def generar_html(r):
 <h2>Qué encontramos</h2>{lista}
 <h2>Temperaturas</h2>{sec_temp}
 {sec_rend}
+{sec_juegos}
 <h2>Tu equipo</h2>{tarjetas}
 <h2>Placa madre y capacidad de ampliación</h2>{ampliacion}
 <h2>Discos</h2>{_tabla(["Disco", "Tipo", "Bus", "Tamaño", "Salud"], filas_d)}
@@ -1061,48 +1486,41 @@ def abrir(ruta):
         webbrowser.open("file:///" + ruta.replace("\\", "/"))
 
 
-def preguntar_si(texto, defecto=True):
-    try:
-        resp = input(texto).strip().lower()
-    except EOFError:
-        return defecto
-    return defecto if not resp else resp in ("s", "si", "sí", "y", "yes")
-
-
 def main():
     if platform.system() != "Windows":
         print("Este script está pensado para Windows.")
         input("Presiona Enter para salir...")
         return
 
-    print(f"=== Diagnóstico de PC (solo lectura) · versión {VERSION} ===\n")
+    print(f"=== Diagnóstico de PC (solo lectura) · versión {VERSION} ===")
+    print("Funciona solo y tarda cerca de 1 minuto. Durante la medición no uses el PC.\n")
     if not es_admin():
         print("Aviso: no estás como administrador. La temperatura del CPU puede no estar disponible.\n")
-    hacer_carga = preguntar_si(
-        f"¿Incluir una prueba de esfuerzo del CPU de {SEG_CARGA} s para medir temperaturas bajo carga?\n"
-        "(El PC trabajará al máximo ese rato; es seguro.) [S/n]: ")
 
-    print("\nRecolectando información del equipo...")
+    print("Recolectando información del equipo...")
+    exe_nv = buscar_nvidia_smi()
     r = {
         "fecha": datetime.now().isoformat(timespec="seconds"),
         "sistema": info_sistema(),
         "cpu": info_cpu(),
-        "placa_base": info_placa_base(),
+        "placa_base": seguro(info_placa_base, {"placas": [], "equipo": {}, "bios": {}}),
         "ram": info_ram(),
         "gpu": info_gpu(),
         "discos": info_discos(),
-        "memoria_virtual": info_memoria_virtual(),
-        "inicio": info_inicio(),
-        "temporales": info_temporales(),
+        "memoria_virtual": seguro(info_memoria_virtual, []),
+        "inicio": seguro(info_inicio, []),
+        "temporales": seguro(info_temporales, {}),
         "plan_energia": plan_energia(),
     }
-    salud = info_salud_discos()
+    r["juegos"] = seguro(info_juegos, {}, r["gpu"], exe_nv)
+    r["notas_juegos"] = notas_juegos(r)
+    salud = seguro(info_salud_discos, [])
 
     print("Midiendo temperaturas y rendimiento:")
-    sens = medir_sensores(hacer_carga)
+    sens = medir_sensores(True)
     r["sensores"] = sens
     r["resumen"] = construir_resumen(sens, salud)
-    r["avisos"] = construir_avisos(sens, r["resumen"], hacer_carga)
+    r["avisos"] = construir_avisos(sens, r["resumen"], True)
 
     print("  Probando velocidad de escritura del disco...")
     unidad = os.path.splitdrive(tempfile.gettempdir())[0] or "C:"
@@ -1120,10 +1538,25 @@ def main():
         f.write(generar_html(r))
 
     print(f"\nListo. Reporte guardado en:\n  {ruta_html}")
-    print("Abriendo en tu navegador...")
+    print("Abriendo en tu navegador (esta ventana se cierra sola)...")
     abrir(ruta_html)
-    input("\nPresiona Enter para salir...")
+    time.sleep(4)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        import traceback
+        detalle = traceback.format_exc()
+        print("\nOcurrió un error inesperado:\n" + detalle)
+        try:
+            ruta_error = os.path.join(carpeta_reportes(), "error_diagnostico.txt")
+            with open(ruta_error, "w", encoding="utf-8") as f:
+                f.write(f"Versión {VERSION}\n{detalle}")
+            print(f"El detalle se guardó en: {ruta_error}")
+        except Exception:
+            pass
+        input("\nPresiona Enter para salir...")
